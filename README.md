@@ -1,0 +1,96 @@
+# FDM Monster MCP
+
+An [MCP](https://modelcontextprotocol.io) server for [FDM Monster](https://github.com/fdm-monster/fdm-monster):
+ask Claude (or any MCP client) about your 3D printer farm in plain language.
+
+> "How is the farm doing?" · "Which printer gets free first?" · "What printed last night?" ·
+> "Do I have the pokeball file for the U1?"
+
+**Status: early, read-only.** It cannot send, pause or cancel prints, or change the queue. This repository is here
+to develop it in the open and to ask the FDM Monster community whether they like the idea.
+
+> Tool names and answers are in **Spanish** for now (the author's farm). English, with Spanish as an option, is
+> planned before any wider release.
+
+## Tools (stage 1, read-only)
+
+| Tool | What it answers |
+|---|---|
+| `resumen_granja` | Every printer now: free, printing, paused, disconnected, not responding or disabled; for a print: file, progress, time left and when it ends; jobs queued per printer |
+| `proximas_libres` | When each printer gets free: the current print, then its queue in order, waiting for the morning in the night hours (same logic as the queue timeline) |
+| `ver_cola` | The print queue per printer: file, slicer time, grams, material and colors |
+| `historial_trabajos` | What printed in a period: start, end, real time against the slicer, result (completed, failed, cancelled, unknown), grams; with a summary per result and printer |
+| `buscar_archivos` | Search stored files by words of the name, material, printer model, slicer or folder |
+
+The printer list of the FDM Monster API includes each printer's API key, user and password: this server copies only
+safe fields and never returns them.
+
+## Compatibility: official FDM Monster and the fork
+
+It is developed and tested against [chepecarlos/fdm-monster](https://github.com/chepecarlos/fdm-monster), a fork
+whose improvements are being proposed to the official FDM Monster. **It also works with the official version, with
+less detail**: what comes from an improvement not merged yet is simply left out of the answers. When the official
+version merges one, that part works there too, without changing this server.
+
+| Detail | Needs | Without it |
+|---|---|---|
+| Slicer time, grams and colors of queued jobs | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | Queued jobs count as 1 h each in `proximas_libres` |
+| History jobs matched to a stored file by name | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | No `file_id` for jobs not started from File Storage |
+| Folders of stored files | [fdm-monster#5655](https://github.com/fdm-monster/fdm-monster/pull/5655) | No folder, the `carpeta` filter finds nothing |
+| Night hours (Settings) | The queue timeline of the fork (not proposed yet) | 11 p.m. to 7 a.m. |
+| Right time left for Klipper / Moonraker printers (Snapmaker U1) | Moonraker fixes of the fork (not proposed yet) | Klipper printers may look idle while printing, and the time left is a guess |
+
+Tested with: fork `2.1.1-fork.12`. Not tested yet with the official `2.1.x`.
+
+## Run it
+
+Next to FDM Monster in its `docker-compose.yml`:
+
+```yaml
+  fdm-monster-mcp:
+    build: https://github.com/chepecarlos/fdm-monster-mcp.git#main
+    ports:
+      - "127.0.0.1:3006:3002"   # local only: no authentication on this port
+    environment:
+      - FDM_URL=http://fdm-monster:4000
+      - TZ=America/El_Salvador   # times are answered in this time zone
+      # - FDM_API_KEY=...        # only when FDM Monster has login enabled (Settings > API keys)
+    restart: unless-stopped
+```
+
+Then add `http://localhost:3006/mcp` as an HTTP MCP server in your client, e.g. Claude Code's `.mcp.json`:
+
+```json
+{ "mcpServers": { "fdm-monster": { "type": "http", "url": "http://localhost:3006/mcp" } } }
+```
+
+`curl localhost:3006/health` answers `{"ok":true}`.
+
+### Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `FDM_URL` | `http://fdm-monster:4000` | FDM Monster address |
+| `FDM_API_KEY` | | API key, sent as `Authorization: Bearer`; needed when login is enabled |
+| `TZ` | `America/El_Salvador` | Time zone of the answers (12-hour clock) |
+| `PORT` | `3002` | Local MCP port, **without authentication**: never publish it beyond localhost |
+| `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_LOGIN_PASSWORD`, `OAUTH_DATA_DIR` | | Optional second port with OAuth 2.1 (one password) for remote clients such as claude.ai, e.g. behind Tailscale Funnel. Not documented yet |
+
+## Roadmap
+
+1. **Read-only** (this version).
+2. **Queue:** add a file, print again a past job, reorder, remove from the queue, check the loaded filament.
+3. **Printers, with confirmation:** send the next queued job, pause, resume, cancel (by job id), enable or disable.
+4. **With [Spoolman](https://github.com/Donkie/Spoolman):** is there enough filament, a plan for the day, record usage.
+
+Never on purpose: deleting things, sending raw G-code, changing settings, uploading files.
+
+## Español
+
+Servidor MCP para preguntarle a Claude por la granja de impresoras de FDM Monster. Por ahora solo lectura y en
+español. Funciona completo con el fork `chepecarlos/fdm-monster` y con menos detalle con la versión oficial (tabla
+de compatibilidad arriba).
+
+## License
+
+[MIT](LICENSE)

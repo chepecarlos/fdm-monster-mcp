@@ -1,0 +1,31 @@
+{
+  "name": "fdm-monster-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MCP server for FDM Monster: ask Claude about your 3D printer farm (status, when printers get free, queue, history, files)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.28.0",
+    "express": "5.2.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chepecarlos/fdm-monster-mcp.git"
+  },
+  "keywords": [
+    "mcp",
+    "fdm-monster",
+    "3d-printing",
+    "octoprint",
+    "moonraker",
+    "klipper",
+    "claude"
+  ]
+}
