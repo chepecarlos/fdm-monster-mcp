@@ -9,18 +9,15 @@ ask Claude (or any MCP client) about your 3D printer farm in plain language.
 **Status: early, read-only.** It cannot send, pause or cancel prints, or change the queue. This repository is here
 to develop it in the open and to ask the FDM Monster community whether they like the idea.
 
-> Tool names and answers are in **Spanish** for now (the author's farm). English, with Spanish as an option, is
-> planned before any wider release.
-
 ## Tools (stage 1, read-only)
 
 | Tool | What it answers |
 |---|---|
-| `resumen_granja` | Every printer now: free, printing, paused, disconnected, not responding or disabled; for a print: file, progress, time left and when it ends; jobs queued per printer |
-| `proximas_libres` | When each printer gets free: the current print, then its queue in order, waiting for the morning in the night hours (same logic as the queue timeline) |
-| `ver_cola` | The print queue per printer: file, slicer time, grams, material and colors |
-| `historial_trabajos` | What printed in a period: start, end, real time against the slicer, result (completed, failed, cancelled, unknown), grams; with a summary per result and printer |
-| `buscar_archivos` | Search stored files by words of the name, material, printer model, slicer or folder |
+| `get_farm_status` | Every printer now: free, printing, paused, disconnected, not responding or disabled; for a print: file, progress, time left and when it ends; jobs queued per printer |
+| `get_printer_availability` | When each printer gets free: the current print, then its queue in order, waiting for the morning in the night hours (same logic as the queue timeline) |
+| `get_queue` | The print queue per printer: file, slicer time, grams, material and colors |
+| `get_print_history` | What printed in a period: start, end, real time against the slicer, result (completed, failed, cancelled, unknown), grams; with a summary per result and printer |
+| `search_files` | Search stored files by words of the name, material, printer model, slicer or folder |
 
 The printer list of the FDM Monster API includes each printer's API key, user and password: this server copies only
 safe fields and never returns them.
@@ -34,9 +31,9 @@ version merges one, that part works there too, without changing this server.
 
 | Detail | Needs | Without it |
 |---|---|---|
-| Slicer time, grams and colors of queued jobs | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | Queued jobs count as 1 h each in `proximas_libres` |
-| History jobs matched to a stored file by name | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | No `file_id` for jobs not started from File Storage |
-| Folders of stored files | [fdm-monster#5655](https://github.com/fdm-monster/fdm-monster/pull/5655) | No folder, the `carpeta` filter finds nothing |
+| Slicer time, grams and colors of queued jobs | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | Queued jobs count as 1 h each in `get_printer_availability` |
+| History jobs matched to a stored file by name | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | No `fileId` for jobs not started from File Storage |
+| Folders of stored files | [fdm-monster#5655](https://github.com/fdm-monster/fdm-monster/pull/5655) | No folder, the `folder` filter finds nothing |
 | Night hours (Settings) | The queue timeline of the fork (not proposed yet) | 11 p.m. to 7 a.m. |
 | Right time left for Klipper / Moonraker printers (Snapmaker U1) | Moonraker fixes of the fork (not proposed yet) | Klipper printers may look idle while printing, and the time left is a guess |
 
@@ -53,7 +50,8 @@ Next to FDM Monster in its `docker-compose.yml`:
       - "127.0.0.1:3006:3002"   # local only: no authentication on this port
     environment:
       - FDM_URL=http://fdm-monster:4000
-      - TZ=America/El_Salvador   # times are answered in this time zone
+      - TZ=America/El_Salvador   # time zone of the answers
+      - LOCALE=en-US             # language of the dates in the answers (e.g. es, de-DE)
       # - FDM_API_KEY=...        # only when FDM Monster has login enabled (Settings > API keys)
     restart: unless-stopped
 ```
@@ -72,7 +70,8 @@ Then add `http://localhost:3006/mcp` as an HTTP MCP server in your client, e.g. 
 |---|---|---|
 | `FDM_URL` | `http://fdm-monster:4000` | FDM Monster address |
 | `FDM_API_KEY` | | API key, sent as `Authorization: Bearer`; needed when login is enabled |
-| `TZ` | `America/El_Salvador` | Time zone of the answers (12-hour clock) |
+| `TZ` | `UTC` | Time zone of the answers and of the `from` / `to` dates |
+| `LOCALE` | `en-US` | Language of the dates in the answers (12-hour clock), e.g. `es`, `de-DE` |
 | `PORT` | `3002` | Local MCP port, **without authentication**: never publish it beyond localhost |
 | `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_LOGIN_PASSWORD`, `OAUTH_DATA_DIR` | | Optional second port with OAuth 2.1 (one password) for remote clients such as claude.ai, e.g. behind Tailscale Funnel. Not documented yet |
 
@@ -87,8 +86,8 @@ Never on purpose: deleting things, sending raw G-code, changing settings, upload
 
 ## Español
 
-Servidor MCP para preguntarle a Claude por la granja de impresoras de FDM Monster. Por ahora solo lectura y en
-español. Funciona completo con el fork `chepecarlos/fdm-monster` y con menos detalle con la versión oficial (tabla
+Servidor MCP para preguntarle a Claude por la granja de impresoras de FDM Monster, en el idioma que quieras
+(las herramientas están en inglés; Claude responde en el idioma del usuario). Por ahora solo lectura. Funciona completo con el fork `chepecarlos/fdm-monster` y con menos detalle con la versión oficial (tabla
 de compatibilidad arriba).
 
 ## License
