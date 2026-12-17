@@ -213,8 +213,8 @@ function findPrinter(list, text) {
   throw new Error(`"${text}" matches several printers: ${names(found)}. Use the id.`);
 }
 
+// Positions are given from 1 (the official FDM Monster counts the queue from 0, the fork from 1).
 const queueItem = (j, extra = {}) => clean({
-  position: j.queuePosition,
   jobId: j.jobId,
   file: j.fileName,
   slicerTime: duration(j.estimatedTimeSeconds ? j.estimatedTimeSeconds / 60 : null),
@@ -383,7 +383,7 @@ const tools = [
             jobs: items.length,
             totalTime: duration(items.reduce((s, j) => s + (j.estimatedTimeSeconds || 0), 0) / 60),
             totalGrams: round(items.reduce((s, j) => s + (j.filamentGrams || 0), 0)),
-            queue: items.map((j) => queueItem(j)),
+            queue: items.map((j, i) => queueItem(j, { position: i + 1 })),
           };
         })
         .filter((g) => only || g.jobs);
@@ -505,9 +505,11 @@ const tools = [
     },
     handler: async (a) => {
       const files = await storedFiles();
+      // The official FDM Monster lists stored files by their storage id ("<uuid>.gcode"): the uploaded name is in the metadata.
+      const nameOf = (f) => f.metadata?._originalFileName || f.fileName;
       const found = files.filter((f) => {
         const m = f.metadata || {};
-        if (a.query && !matchesAll(`${f.fileName} ${m._originalFileName || ""}`, a.query)) return false;
+        if (a.query && !matchesAll(nameOf(f), a.query)) return false;
         if (a.material && !matchesAll(materialOf(m), a.material)) return false;
         if (a.printer_model && !matchesAll(m.printerModel, a.printer_model)) return false;
         if (a.slicer && !matchesAll(`${m.slicerVersion || ""} ${m.generatedBy || ""}`, a.slicer)) return false;
@@ -519,7 +521,7 @@ const tools = [
         return true;
       });
       const sort = a.sort || "recent";
-      if (sort === "name") found.sort((x, y) => x.fileName.localeCompare(y.fileName));
+      if (sort === "name") found.sort((x, y) => nameOf(x).localeCompare(nameOf(y)));
       else if (sort === "duration") found.sort((x, y) => (slicerSecondsOf(y.metadata) || 0) - (slicerSecondsOf(x.metadata) || 0));
       else found.sort((x, y) => Date.parse(y.createdAt) - Date.parse(x.createdAt));
       const limit = a.limit || 20;
@@ -532,7 +534,7 @@ const tools = [
           const sec = slicerSecondsOf(m);
           return clean({
             fileId: f.fileStorageId,
-            name: f.fileName,
+            name: nameOf(f),
             folder: m._path || undefined,
             slicerTime: duration(sec ? sec / 60 : null),
             slicerMinutes: round(sec ? sec / 60 : null),

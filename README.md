@@ -31,13 +31,16 @@ version merges one, that part works there too, without changing this server.
 
 | Detail | Needs | Without it |
 |---|---|---|
-| Slicer time, grams and colors of queued jobs | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | Queued jobs count as 1 h each in `get_printer_availability` |
+| Material and colors of queued jobs | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | Only the file, slicer time and grams |
 | History jobs matched to a stored file by name | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | No `fileId` for jobs not started from File Storage |
 | Folders of stored files | [fdm-monster#5655](https://github.com/fdm-monster/fdm-monster/pull/5655) | No folder, the `folder` filter finds nothing |
 | Night hours (Settings) | The queue timeline of the fork (not proposed yet) | 11 p.m. to 7 a.m. |
-| Right time left for Klipper / Moonraker printers (Snapmaker U1) | Moonraker fixes of the fork (not proposed yet) | Klipper printers may look idle while printing, and the time left is a guess |
+| Klipper / Moonraker printers (Snapmaker U1) seen while printing, with the right time left | Moonraker fixes of the fork (not proposed yet) | A printing U1 may be reported as `disconnected` with no file: the official version loses the print state between Moonraker's partial updates |
 
-Tested with: fork `2.1.1-fork.12`. Not tested yet with the official `2.1.x`.
+With the official version, Klipper printers need *Settings > Experimental Moonraker support* enabled; printers
+added before enabling it connect after a restart of FDM Monster.
+
+Tested with: fork `2.1.1-fork.12` and the official `2.1.2` (login enabled, with an API key).
 
 ## Run it
 
