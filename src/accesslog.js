@@ -1,15 +1,14 @@
-// Registro de accesos del MCP público: una línea JSON por evento en
-// $OAUTH_DATA_DIR/access.log (y también en stdout → `docker logs`).
-// Rota a access.log.1 al pasar de MAX_BYTES (se conserva solo una copia vieja).
+// Access log of the public MCP: one JSON line per event in $OAUTH_DATA_DIR/access.log
+// (and on stderr → `docker logs`). Rotates to access.log.1 past MAX_BYTES (one old copy kept).
 //
-// Eventos: register (claude.ai se registra), login_ok / login_fail / login_blocked,
-// token (emisión/renovación), mcp (cada petición a /mcp: método JSON-RPC,
-// herramienta y argumentos resumidos, código HTTP y duración).
+// Events: register (a client such as claude.ai registers), login_ok / login_fail / login_blocked,
+// token (issued/refreshed), mcp (every request to /mcp: JSON-RPC method, tool, short arguments,
+// HTTP status and duration).
 const fs = require("fs");
 const path = require("path");
 
 const MAX_BYTES = 5 * 1024 * 1024;
-const MAX_ARGS = 300; // caracteres de argumentos que se guardan por llamada
+const MAX_ARGS = 300; // characters of arguments kept per call
 
 let file = null;
 
@@ -21,18 +20,18 @@ function init(dataDir) {
 function rotate() {
   try {
     if (fs.statSync(file).size > MAX_BYTES) fs.renameSync(file, file + ".1");
-  } catch (_) { /* aún no existe */ }
+  } catch (_) { /* does not exist yet */ }
 }
 
 function log(event, fields = {}) {
   const line = JSON.stringify({ ts: new Date().toISOString(), event, ...fields });
-  console.error(`[acceso] ${line}`);
+  console.error(`[access] ${line}`);
   if (!file) return;
   try {
     rotate();
     fs.appendFileSync(file, line + "\n", { mode: 0o600 });
   } catch (e) {
-    console.error("No se pudo escribir access.log:", e.message);
+    console.error("Could not write access.log:", e.message);
   }
 }
 

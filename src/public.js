@@ -1,12 +1,12 @@
-// MCP público para claude.ai (conector personalizado, modo voz) vía Tailscale Funnel.
+// Public MCP for remote clients (e.g. a claude.ai custom connector), published for example
+// with Tailscale Funnel or a reverse proxy with HTTPS.
 //
-// Personalización local (no viene del repo original). Se activa desde index.js
-// solo si existen MCP_PUBLIC_PORT y MCP_PUBLIC_URL. Escucha en un puerto aparte
-// del local y solo sirve:
-//   /mcp                     Streamable HTTP sin estado, exige Bearer token
+// Started by index.js only when MCP_PUBLIC_PORT and MCP_PUBLIC_URL are set. It listens on its
+// own port, apart from the local one, and only serves:
+//   /mcp                     stateless Streamable HTTP, requires a Bearer token
 //   /.well-known/*, /register, /authorize, /token, /revoke   OAuth 2.1 (SDK)
-//   /login                   formulario de contraseña (src/oauth.js)
-// Todo lo demás → 404. Cada acceso queda en $OAUTH_DATA_DIR/access.log.
+//   /login                   password form (src/oauth.js)
+// Everything else → 404. Every access is written to $OAUTH_DATA_DIR/access.log.
 const express = require("express");
 const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
 const { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } = require("@modelcontextprotocol/sdk/server/auth/router.js");
@@ -28,7 +28,7 @@ function startPublicServer(createMcpServer) {
   });
 
   const app = express();
-  app.set("trust proxy", 1); // detrás de Tailscale Funnel (X-Forwarded-For)
+  app.set("trust proxy", 1); // behind a proxy such as Tailscale Funnel (X-Forwarded-For)
   app.disable("x-powered-by");
 
   app.use(mcpAuthRouter({
@@ -47,12 +47,11 @@ function startPublicServer(createMcpServer) {
   app.use((req, res) => res.status(404).end());
 
   app.listen(port, () => {
-    console.error(`MCP público (OAuth) en el puerto ${port} → ${mcpUrl.href}`);
+    console.error(`Public MCP (OAuth) on port ${port} → ${mcpUrl.href}`);
   });
 }
 
-// Sin estado: un Server + transporte nuevos por petición (no hay sesiones que
-// se pierdan si el contenedor se reinicia).
+// Stateless: a new Server and transport per request (no sessions to lose on a restart).
 async function handleMcp(req, res, createMcpServer, provider) {
   const start = Date.now();
   const msgs = Array.isArray(req.body) ? req.body : [req.body];
@@ -78,7 +77,7 @@ async function handleMcp(req, res, createMcpServer, provider) {
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   } catch (e) {
-    console.error("Error en /mcp público:", e);
+    console.error("Error in public /mcp:", e);
     if (!res.headersSent) {
       res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
     }

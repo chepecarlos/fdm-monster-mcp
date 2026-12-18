@@ -76,7 +76,54 @@ Then add `http://localhost:3006/mcp` as an HTTP MCP server in your client, e.g. 
 | `TZ` | `UTC` | Time zone of the answers and of the `from` / `to` dates |
 | `LOCALE` | `en-US` | Language of the dates in the answers (12-hour clock), e.g. `es`, `de-DE` |
 | `PORT` | `3002` | Local MCP port, **without authentication**: never publish it beyond localhost |
-| `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_LOGIN_PASSWORD`, `OAUTH_DATA_DIR` | | Optional second port with OAuth 2.1 (one password) for remote clients such as claude.ai, e.g. behind Tailscale Funnel. Not documented yet |
+| `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_LOGIN_PASSWORD`, `OAUTH_DATA_DIR` | | Optional public port with login, see below |
+
+### Remote access (claude.ai, phone)
+
+claude.ai connects from the internet, so it cannot use the local port. Set these variables and the
+server opens a second port that only serves `/mcp` with a token, the OAuth 2.1 endpoints and a
+password page; everything else answers 404. FDM Monster itself is never exposed.
+
+| Variable | |
+|---|---|
+| `MCP_PUBLIC_PORT` | e.g. `3003`. Publish it **only** through an HTTPS proxy (Tailscale Funnel, Caddy, …) |
+| `MCP_PUBLIC_URL` | Public HTTPS address, e.g. `https://fdm-monster-mcp.example.ts.net` |
+| `MCP_LOGIN_PASSWORD` | Password asked when connecting, 12 characters or more |
+| `OAUTH_DATA_DIR` | Folder for clients, tokens (hashed) and `access.log`, default `/data`: mount a volume |
+
+In claude.ai: Settings > Connectors > Add custom connector > `<MCP_PUBLIC_URL>/mcp`, then type the
+password. Ten wrong passwords in 15 minutes lock the login for 15 minutes. Access tokens last 1 hour
+and refresh tokens 90 days. To cut every client off: change the password, delete `oauth.json` from
+`OAUTH_DATA_DIR` and restart.
+
+Example with Tailscale Funnel (Funnel must be allowed for the node in the tailnet policy; the alias is needed because
+inside the sidecar its own hostname would resolve to itself):
+
+```yaml
+  fdm-monster-mcp:
+    # ...as above, plus:
+    environment:
+      - MCP_PUBLIC_PORT=3003
+      - MCP_PUBLIC_URL=https://fdm-monster-mcp.<your-tailnet>.ts.net
+      - MCP_LOGIN_PASSWORD=${MCP_LOGIN_PASSWORD}
+    volumes:
+      - ./mcp_data:/data
+    networks:
+      default:
+        aliases: [mcp-server]
+
+  ts-fdm-monster-mcp:
+    image: tailscale/tailscale:latest
+    hostname: fdm-monster-mcp
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+    volumes:
+      - ./ts_mcp_data:/var/lib/tailscale
+    devices: [/dev/net/tun:/dev/net/tun]
+    cap_add: [NET_ADMIN]
+    entrypoint: /bin/sh -c "/usr/local/bin/containerboot & until tailscale status --peers=false 2>/dev/null | grep -q fdm-monster-mcp; do sleep 2; done; tailscale funnel --bg http://mcp-server:3003; wait"
+```
 
 ## Roadmap
 
