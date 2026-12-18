@@ -39,4 +39,7 @@ async function request(method, path, { query, body } = {}) {
 module.exports = {
   FdmError,
   get: (path, query) => request("GET", path, { query }),
+  post: (path, body) => request("POST", path, { body: body ?? {} }),
+  put: (path, body) => request("PUT", path, { body: body ?? {} }),
+  del: (path) => request("DELETE", path),
 };

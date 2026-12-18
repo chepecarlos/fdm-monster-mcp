@@ -4,12 +4,14 @@ An [MCP](https://modelcontextprotocol.io) server for [FDM Monster](https://githu
 ask Claude (or any MCP client) about your 3D printer farm in plain language.
 
 > "How is the farm doing?" · "Which printer gets free first?" · "What printed last night?" ·
-> "Do I have the pokeball file for the U1?"
+> "Do I have the pokeball file for the U1?" · "Queue two pokeballs on the U1 that gets free first" ·
+> "Print again what came out of Maomao yesterday"
 
-**Status: early, read-only.** It cannot send, pause or cancel prints, or change the queue. This repository is here
-to develop it in the open and to ask the FDM Monster community whether they like the idea.
+**Status: early.** It reads the farm and can change the queue, but it **never starts, pauses or cancels a print**:
+a queued job waits until someone sends it from FDM Monster. `MCP_READ_ONLY=true` leaves only the read tools.
+This repository is here to develop it in the open and to ask the FDM Monster community whether they like the idea.
 
-## Tools (stage 1, read-only)
+## Tools (stage 1, read)
 
 | Tool | What it answers |
 |---|---|
@@ -18,6 +20,21 @@ to develop it in the open and to ask the FDM Monster community whether they like
 | `get_queue` | The print queue per printer: file, slicer time, grams, material and colors |
 | `get_print_history` | What printed in a period: start, end, real time against the slicer, result (completed, failed, cancelled, unknown), grams; with a summary per result and printer |
 | `search_files` | Search stored files by words of the name, material, printer model, slicer or folder |
+| `check_loaded_filament` | For a queued job: the filament each tool needs against what is loaded (Snapmaker U1 tool heads, or OctoPrint + Spoolman), with the tool head that would be used |
+
+## Tools (stage 2, the queue)
+
+| Tool | What it does |
+|---|---|
+| `add_to_queue` | Queue a stored file on a printer: one or more copies, at the end or at a position |
+| `reprint_job` | Queue again the file of a past job (from the history), on its printer or another one |
+| `move_in_queue` | Move a queued job to another place of its printer's queue |
+| `remove_from_queue` | Take a queued job out of the queue (the stored file is kept; printing jobs are never touched) |
+
+Safety: a 3MF project without G-code is refused, and so is a file sliced for another machine when the printer has
+a machine model set (*Machine model* in the printer dialog of the fork): Claude has to ask you and call again with
+`ignore_model_mismatch`. "COREONE", "Prusa CORE One" and "Core One" count as the same model; "COREONEMMU3" is
+another one. `remove_from_queue` is marked destructive, so clients ask before using it.
 
 The printer list of the FDM Monster API includes each printer's API key, user and password: this server copies only
 safe fields and never returns them.
@@ -33,6 +50,8 @@ version merges one, that part works there too, without changing this server.
 |---|---|---|
 | Material and colors of queued jobs | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | Only the file, slicer time and grams |
 | History jobs matched to a stored file by name | [fdm-monster#5656](https://github.com/fdm-monster/fdm-monster/pull/5656) | No `fileId` for jobs not started from File Storage |
+| Machine model of each printer: `model` in the answers, the `printer_model` filter of `get_printer_availability`, the model check when queueing | The fork's *Machine model* field (not proposed yet) | No model: files are queued without the check |
+| `check_loaded_filament` | The fork's filament mapping (Snapmaker U1, OctoPrint + Spoolman; not proposed yet) | Answers "not available" |
 | Folders of stored files | [fdm-monster#5655](https://github.com/fdm-monster/fdm-monster/pull/5655) | No folder, the `folder` filter finds nothing |
 | Night hours (Settings) | The queue timeline of the fork (not proposed yet) | 11 p.m. to 7 a.m. |
 | Klipper / Moonraker printers (Snapmaker U1) seen while printing, with the right time left | Moonraker fixes of the fork (not proposed yet) | A printing U1 may be reported as `disconnected` with no file: the official version loses the print state between Moonraker's partial updates |
@@ -40,7 +59,7 @@ version merges one, that part works there too, without changing this server.
 With the official version, Klipper printers need *Settings > Experimental Moonraker support* enabled; printers
 added before enabling it connect after a restart of FDM Monster.
 
-Tested with: fork `2.1.1-fork.12` and the official `2.1.2` (login enabled, with an API key).
+Tested with: fork `2.1.1-fork.14` plus its development branch (machine model), and the official `2.1.2` (login enabled, with an API key).
 
 ## Run it
 
@@ -75,6 +94,7 @@ Then add `http://localhost:3006/mcp` as an HTTP MCP server in your client, e.g. 
 | `FDM_API_KEY` | | API key, sent as `Authorization: Bearer`; needed when login is enabled |
 | `TZ` | `UTC` | Time zone of the answers and of the `from` / `to` dates |
 | `LOCALE` | `en-US` | Language of the dates in the answers (12-hour clock), e.g. `es`, `de-DE` |
+| `MCP_READ_ONLY` | `false` | `true` hides the tools that change the queue |
 | `PORT` | `3002` | Local MCP port, **without authentication**: never publish it beyond localhost |
 | `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_LOGIN_PASSWORD`, `OAUTH_DATA_DIR` | | Optional public port with login, see below |
 
@@ -127,8 +147,8 @@ inside the sidecar its own hostname would resolve to itself):
 
 ## Roadmap
 
-1. **Read-only** (this version).
-2. **Queue:** add a file, print again a past job, reorder, remove from the queue, check the loaded filament.
+1. **Read-only** (done).
+2. **Queue:** add a file, print again a past job, reorder, remove from the queue, check the loaded filament (this version).
 3. **Printers, with confirmation:** send the next queued job, pause, resume, cancel (by job id), enable or disable.
 4. **With [Spoolman](https://github.com/Donkie/Spoolman):** is there enough filament, a plan for the day, record usage.
 
@@ -137,7 +157,8 @@ Never on purpose: deleting things, sending raw G-code, changing settings, upload
 ## Español
 
 Servidor MCP para preguntarle a Claude por la granja de impresoras de FDM Monster, en el idioma que quieras
-(las herramientas están en inglés; Claude responde en el idioma del usuario). Por ahora solo lectura. Funciona completo con el fork `chepecarlos/fdm-monster` y con menos detalle con la versión oficial (tabla
+(las herramientas están en inglés; Claude responde en el idioma del usuario). Lee la granja y puede cambiar la cola
+(agregar, reimprimir, mover, quitar), pero nunca arranca, pausa ni cancela una impresión. Funciona completo con el fork `chepecarlos/fdm-monster` y con menos detalle con la versión oficial (tabla
 de compatibilidad arriba).
 
 ## License

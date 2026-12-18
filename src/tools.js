@@ -1,5 +1,7 @@
-// Tools of the FDM Monster MCP. Stage 1: READ-ONLY (farm status, when printers get free, the queue, print history
-// and stored files). Nothing here sends a command to a printer or changes the queue.
+// Tools of the FDM Monster MCP.
+// Stage 1, read-only: farm status, when printers get free, the queue, print history and stored files.
+// Stage 2, the queue: add a file, print a past job again, reorder, remove from the queue, check the loaded filament.
+// Nothing here starts, pauses or cancels a print: queue changes only (MCP_READ_ONLY=true hides them).
 // The printer list of the API includes each printer's API key, user and password: they are never returned.
 const api = require("./fdm.js");
 
@@ -80,7 +82,19 @@ async function printers() {
     enabled: !!p.enabled,
     disabledReason: p.disabledReason || undefined,
     type: TYPES[p.printerType] ?? `type ${p.printerType}`,
+    // Machine model set on the printer (fork, "Machine model" field); the official version has none
+    model: p.printerModel || undefined,
   }));
+}
+
+// "COREONE", "Prusa CORE One" and "Core One" are the same machine; "COREONEMMU3" is another one.
+const normModel = (m) => String(m ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase()
+  .replace(/[^a-z0-9]/g, "").replace(/^(original)?prusa/, "");
+function modelMatch(printerModel, fileModel) {
+  const p = normModel(printerModel);
+  const f = normModel(fileModel);
+  if (!p || !f) return "unknown";
+  return p === f ? "match" : "mismatch";
 }
 
 async function socketOf(id) {
@@ -305,6 +319,7 @@ const tools = [
           id: p.id,
           name: p.name,
           type: p.type,
+          model: p.model,
           ...r,
           disabledReason: p.disabledReason,
           queued: queue.length,
@@ -327,6 +342,10 @@ const tools = [
       properties: {
         count_night: { type: "boolean", default: true, description: "Queued jobs do not start at night (nobody sends them)." },
         printer: PRINTER,
+        printer_model: {
+          type: "string",
+          description: "Only printers of this machine model, e.g. the printerModel of a file from search_files ('Snapmaker U1', 'COREONE'). Printers with no model set are kept, marked modelNotSet.",
+        },
       },
     },
     handler: async (a) => {
@@ -336,12 +355,15 @@ const tools = [
       const only = findPrinter(list, a.printer);
       const result = rows
         .filter((r) => (!only || r.p.id === only.id) && r.state !== "disabled")
+        .filter((r) => !a.printer_model || modelMatch(r.p.model, a.printer_model) !== "mismatch")
         .map((r) => {
           const available = ["free", "printing", "paused", "cancelling"].includes(r.state);
           const { freeAt, jobs } = plan(r, now, countNight, night);
           return clean({
             id: r.p.id,
             name: r.p.name,
+            model: r.p.model,
+            modelNotSet: a.printer_model && !r.p.model ? true : undefined,
             state: r.state,
             now: r.file ? { file: r.file, endsAround: r.endsAround, timeLeft: r.timeLeft } : undefined,
             queue: jobs,
@@ -554,13 +576,294 @@ const tools = [
   },
 ];
 
+// ---------- stage 2: the queue ----------
+// Queue changes only: a queued job waits until someone sends it to the printer, nothing here starts a print.
+const READ_ONLY = /^(1|true|yes)$/i.test(process.env.MCP_READ_ONLY || "");
+const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const MAX_COPIES = 10;
+const fileNameOf = (f) => f.metadata?._originalFileName || f.fileName;
+
+async function queueOfPrinter(printerId) {
+  return (await globalQueue())
+    .filter((j) => j.printerId === printerId)
+    .sort((x, y) => (x.queuePosition ?? 0) - (y.queuePosition ?? 0));
+}
+
+async function queuedJob(jobId) {
+  const queue = await globalQueue();
+  const job = queue.find((j) => j.jobId === Number(jobId));
+  if (!job) throw new Error(`Job ${jobId} is not in the queue (it may be printing, done or removed). See get_queue.`);
+  return job;
+}
+
+function requirePrinter(list, text) {
+  if (text === undefined || text === null || text === "") throw new Error("Say which printer (name or id).");
+  const p = findPrinter(list, text);
+  if (!p.enabled) throw new Error(`${p.name} is disabled${p.disabledReason ? ` (${p.disabledReason})` : ""}: enable it in FDM Monster first.`);
+  return p;
+}
+
+async function findStoredFile(text) {
+  const files = await storedFiles();
+  const t = String(text ?? "").trim();
+  if (!t) throw new Error("Say which file (fileId from search_files, or words of its name).");
+  const byId = files.find((f) => f.fileStorageId === t);
+  if (byId) return byId;
+  const exact = files.filter((f) => norm(fileNameOf(f)) === norm(t));
+  if (exact.length === 1) return exact[0];
+  const found = files.filter((f) => matchesAll(fileNameOf(f), t));
+  if (found.length === 1) return found[0];
+  if (!found.length) throw new Error(`No stored file matches "${text}". Use search_files.`);
+  const sample = found.slice(0, 10).map((f) => `${fileNameOf(f)}${f.metadata?._path ? ` [${f.metadata._path}]` : ""} (fileId ${f.fileStorageId})`);
+  throw new Error(`"${text}" matches ${found.length} files: ${sample.join("; ")}${found.length > 10 ? "; …" : ""}. Use the fileId.`);
+}
+
+// A file sliced for another machine is refused unless the user confirmed it (ignore_model_mismatch).
+function checkFileFor(printer, file, ignoreMismatch) {
+  const m = file.metadata || {};
+  if (file.fileFormat !== "gcode" && !slicerSecondsOf(m)) {
+    throw new Error(`${fileNameOf(file)} is a 3MF project without sliced G-code: it cannot be printed. Slice it and upload the G-code.`);
+  }
+  const match = modelMatch(printer.model, m.printerModel);
+  if (match === "mismatch" && !ignoreMismatch) {
+    throw new Error(
+      `${fileNameOf(file)} was sliced for ${m.printerModel} and ${printer.name} is ${printer.model}. Nothing was queued. ` +
+      "Ask the user; only if they confirm, call again with ignore_model_mismatch=true.",
+    );
+  }
+  return clean({
+    match,
+    fileModel: m.printerModel || undefined,
+    printerModel: printer.model,
+    note: match === "unknown" ? (printer.model ? "The file does not say its printer model." : "The printer has no model set, so it could not be checked.") : undefined,
+  });
+}
+
+// Moves the given jobs to a position (from 1) of the printer's queue, keeping the order of the others.
+async function moveJobs(printerId, jobIds, position) {
+  const queue = await queueOfPrinter(printerId);
+  const ids = queue.map((j) => j.jobId);
+  const moving = ids.filter((id) => jobIds.includes(id));
+  const rest = ids.filter((id) => !jobIds.includes(id));
+  const at = Math.min(Math.max(Math.trunc(position) - 1, 0), rest.length);
+  const order = [...rest.slice(0, at), ...moving, ...rest.slice(at)];
+  if (order.some((id, i) => id !== ids[i])) await api.put(`/print-queue/${printerId}/reorder`, { jobIds: order });
+  return order;
+}
+
+async function queueAnswer(printer, ids, mark = "new") {
+  const queue = await queueOfPrinter(printer.id);
+  return queue.map((j, i) => queueItem(j, { position: i + 1, [mark]: ids.includes(j.jobId) ? true : undefined }));
+}
+
+async function addFileToQueue(printer, file, copies, position) {
+  const n = Math.min(Math.max(Math.trunc(copies || 1), 1), MAX_COPIES);
+  const ids = [];
+  for (let i = 0; i < n; i++) {
+    const job = await api.post(`/print-queue/${printer.id}/from-file`, { fileStorageId: file.fileStorageId, addToQueue: true });
+    ids.push(job.id);
+  }
+  if (position) await moveJobs(printer.id, ids, position);
+  return ids;
+}
+
+const COPIES = { type: "integer", minimum: 1, maximum: MAX_COPIES, default: 1, description: "How many copies to queue." };
+const POSITION = { type: "integer", minimum: 1, description: "Place in the printer's queue, 1 = next. Default: at the end." };
+const IGNORE_MODEL = {
+  type: "boolean",
+  default: false,
+  description: "Queue even if the file was sliced for another machine model. Only after the user confirmed it.",
+};
+
+const queueTools = [
+  {
+    name: "add_to_queue",
+    title: "Add a stored file to a printer's queue",
+    annotations: WRITE,
+    description:
+      "Queue a stored file (File Storage) on a printer, at the end or at a position, one or more copies. It does NOT " +
+      "start the print: queued jobs wait until someone sends them. Refuses a 3MF without G-code and, when the printer " +
+      "has a machine model set, a file sliced for another model (unless ignore_model_mismatch after the user agrees). " +
+      "Find the file first with search_files and the printer with get_printer_availability. Tell the user what was queued.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        printer: PRINTER,
+        file: { type: "string", description: "fileId from search_files (best), or words of the file name if only one file matches." },
+        copies: COPIES,
+        position: POSITION,
+        ignore_model_mismatch: IGNORE_MODEL,
+      },
+      required: ["printer", "file"],
+    },
+    handler: async (a) => {
+      const printer = requirePrinter(await printers(), a.printer);
+      const file = await findStoredFile(a.file);
+      const modelCheck = checkFileFor(printer, file, a.ignore_model_mismatch === true);
+      const ids = await addFileToQueue(printer, file, a.copies, a.position);
+      return clean({
+        queued: { printer: printer.name, file: fileNameOf(file), copies: ids.length, jobIds: ids },
+        modelCheck,
+        queue: await queueAnswer(printer, ids),
+      });
+    },
+  },
+  {
+    name: "reprint_job",
+    title: "Print a past job again",
+    annotations: WRITE,
+    description:
+      "Queue again the file of a past job (jobId from get_print_history), on the same printer or another one. Needs the " +
+      "file to still be in File Storage. Like add_to_queue it does NOT start the print and checks the machine model.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "integer", description: "jobId of the past job (get_print_history)." },
+        printer: { type: "string", description: "Printer name or id. Default: the printer of the past job." },
+        copies: COPIES,
+        position: POSITION,
+        ignore_model_mismatch: IGNORE_MODEL,
+      },
+      required: ["job_id"],
+    },
+    handler: async (a) => {
+      const job = await api.get(`/print-jobs/${Number(a.job_id)}`);
+      const files = await storedFiles();
+      const file =
+        (job.fileStorageId && files.find((f) => f.fileStorageId === job.fileStorageId)) ||
+        files.find((f) => norm(fileNameOf(f)) === norm(job.fileName));
+      if (!file) throw new Error(`The file of job ${a.job_id} (${job.fileName}) is not in File Storage anymore: upload it again to print it.`);
+      const list = await printers();
+      const printer = requirePrinter(list, a.printer ?? job.printerId);
+      const modelCheck = checkFileFor(printer, file, a.ignore_model_mismatch === true);
+      const ids = await addFileToQueue(printer, file, a.copies, a.position);
+      return clean({
+        queued: { printer: printer.name, file: fileNameOf(file), copies: ids.length, jobIds: ids, from: `job ${job.id}` },
+        modelCheck,
+        queue: await queueAnswer(printer, ids),
+      });
+    },
+  },
+  {
+    name: "move_in_queue",
+    title: "Move a queued job",
+    annotations: { ...WRITE, idempotentHint: true },
+    description: "Move a queued job (jobId from get_queue) to another place of its printer's queue: 1 = next, a big number = last.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "integer", description: "jobId of the queued job (get_queue)." },
+        position: { type: "integer", minimum: 1, description: "New place, 1 = next." },
+      },
+      required: ["job_id", "position"],
+    },
+    handler: async (a) => {
+      const job = await queuedJob(a.job_id);
+      const printer = (await printers()).find((p) => p.id === job.printerId) || { id: job.printerId, name: job.printerName };
+      await moveJobs(job.printerId, [job.jobId], a.position);
+      return clean({ moved: { jobId: job.jobId, file: job.fileName, printer: printer.name }, queue: await queueAnswer(printer, [job.jobId], "moved") });
+    },
+  },
+  {
+    name: "remove_from_queue",
+    title: "Take a job out of the queue",
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+    description:
+      "Take a queued job (jobId from get_queue) out of its printer's queue. The stored file is kept and can be queued " +
+      "again. Only queued jobs: it never touches a job that is printing. Confirm with the user which job first.",
+    inputSchema: {
+      type: "object",
+      properties: { job_id: { type: "integer", description: "jobId of the queued job (get_queue)." } },
+      required: ["job_id"],
+    },
+    handler: async (a) => {
+      const job = await queuedJob(a.job_id);
+      await api.del(`/print-queue/${job.printerId}/${job.jobId}`);
+      const printer = (await printers()).find((p) => p.id === job.printerId) || { id: job.printerId, name: job.printerName };
+      return clean({ removed: { jobId: job.jobId, file: job.fileName, printer: printer.name }, queue: await queueAnswer(printer, []) });
+    },
+  },
+  {
+    name: "check_loaded_filament",
+    title: "Filament loaded vs. what a queued job needs",
+    annotations: RO,
+    description:
+      "For a queued job (jobId from get_queue): the filament each tool of the file needs (type, color, grams) against " +
+      "what is loaded in the printer, and the tool head FDM Monster would use. Works with Snapmaker U1 (tool heads) and " +
+      "OctoPrint printers with the Spoolman plugin; other printers or the official FDM Monster: not available.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "integer", description: "jobId of the queued job (get_queue)." },
+        printer: { type: "string", description: "Check against another printer (name or id). Default: the job's printer." },
+      },
+      required: ["job_id"],
+    },
+    handler: async (a) => {
+      const job = await queuedJob(a.job_id);
+      const list = await printers();
+      const printer = a.printer ? findPrinter(list, a.printer) : list.find((p) => p.id === job.printerId);
+      if (!printer) throw new Error(`The printer of job ${job.jobId} was not found.`);
+      let r;
+      try {
+        r = await api.get(`/print-queue/${printer.id}/filament-mapping/${job.jobId}`);
+      } catch (e) {
+        // The job was just found in the queue, so a 404 means this FDM Monster has no such endpoint (official version)
+        if (/answered 404/.test(e.message)) {
+          return { supported: false, note: "This FDM Monster version cannot read the loaded filament." };
+        }
+        throw e;
+      }
+      if (!r?.supported) return { supported: false, printer: printer.name, note: "This printer does not report its loaded filament (only Snapmaker U1, or OctoPrint with Spoolman)." };
+      const headOf = new Map((r.loaded || []).map((h) => [h.head, h]));
+      // "PLA" and "PLA PLUS" / "Hyper PLA Plus" are the same family: only a different family (PLA vs PETG) is a problem
+      const words = (x) => norm(x).split(" ").filter(Boolean);
+      const typeCheck = (need, have) => {
+        if (!need || !have || norm(need) === norm(have)) return "same";
+        const n = words(need), h = words(have);
+        return n.some((w) => h.includes(w)) ? "similar" : "different";
+      };
+      const tools = (r.required || []).map((slot) => {
+        const pick = (r.suggested || []).find((s) => s.tool === slot.tool);
+        const head = pick?.head === null || pick?.head === undefined ? null : headOf.get(pick.head);
+        const type = head?.loaded ? typeCheck(slot.type, head.type) : null;
+        const problem = !head || !head.loaded ? "nothing loaded for this tool" : type === "different" ? `needs ${slot.type}, loaded ${head.type}` : undefined;
+        return clean({
+          tool: slot.tool + 1,
+          needs: clean({ type: slot.type, color: slot.color, grams: round(slot.grams, 1) }),
+          head: head ? head.head + 1 : undefined,
+          loaded: head ? clean({ type: head.type, color: head.color, vendor: head.vendor, name: head.name, remainingGrams: round(head.remainingGrams, 0) }) : undefined,
+          typeNote: type === "similar" ? `needs ${slot.type}, loaded ${head.type} (same family)` : undefined,
+          lowFilament: head?.remainingGrams != null && slot.grams != null && head.remainingGrams < slot.grams ? true : undefined,
+          problem,
+        });
+      });
+      return clean({
+        supported: true,
+        printer: printer.name,
+        machine: r.machineType,
+        file: job.fileName,
+        ok: tools.every((t) => !t.problem && !t.lowFilament),
+        tools,
+        loadedHeads: (r.loaded || []).map((h) => clean({ head: h.head + 1, loaded: h.loaded, type: h.type, color: h.color, name: h.name, remainingGrams: round(h.remainingGrams, 0) })),
+        note: "Colors are hex: compare them by eye (close shades usually mean the same filament). Tools and heads are counted from 1.",
+      });
+    },
+  },
+];
+
 const INSTRUCTIONS =
   "3D printer farm managed by FDM Monster (OctoPrint and Klipper/Moonraker printers, e.g. Snapmaker U1). " +
-  "This server is READ-ONLY: it cannot send, pause or cancel prints or change the queue; when asked, say that for now " +
-  "it is done in the FDM Monster web page. " +
   "For general questions start with get_farm_status; to decide where to print, get_printer_availability; " +
   "for what already printed, get_print_history; to find a file, search_files. " +
+  (READ_ONLY
+    ? "This server is READ-ONLY: it cannot change the queue or send, pause or cancel prints; say that it is done in " +
+      "the FDM Monster web page. "
+    : "It can change the queue (add_to_queue, reprint_job, move_in_queue, remove_from_queue) but it cannot send, " +
+      "pause or cancel prints: a queued job waits until someone sends it from the FDM Monster web page. Before " +
+      "changing the queue be sure of the file and the printer (ask when several match) and afterwards say what " +
+      "changed. Never set ignore_model_mismatch without the user's OK. ") +
   "Times in the answers are already in the farm's local time. Times left are estimates (slicer time minus the time " +
   "printed). Answer in the user's language.";
 
-module.exports = { tools, INSTRUCTIONS };
+module.exports = { tools: READ_ONLY ? tools : [...tools, ...queueTools], INSTRUCTIONS };
