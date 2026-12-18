@@ -67,7 +67,7 @@ Next to FDM Monster in its `docker-compose.yml`:
 
 ```yaml
   fdm-monster-mcp:
-    build: https://github.com/chepecarlos/fdm-monster-mcp.git#main
+    image: chepecarlos/fdm-monster-mcp:1.1.0   # amd64 and arm64 (Raspberry Pi)
     ports:
       - "127.0.0.1:3006:3002"   # local only: no authentication on this port
     environment:
@@ -77,6 +77,9 @@ Next to FDM Monster in its `docker-compose.yml`:
       # - FDM_API_KEY=...        # only when FDM Monster has login enabled (Settings > API keys)
     restart: unless-stopped
 ```
+
+Images are built by GitHub Actions on every release tag ([Docker Hub](https://hub.docker.com/r/chepecarlos/fdm-monster-mcp)).
+To build from the code instead: `build: https://github.com/chepecarlos/fdm-monster-mcp.git#main`.
 
 Then add `http://localhost:3006/mcp` as an HTTP MCP server in your client, e.g. Claude Code's `.mcp.json`:
 
