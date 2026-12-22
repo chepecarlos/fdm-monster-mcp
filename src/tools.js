@@ -1,7 +1,8 @@
 // Tools of the FDM Monster MCP.
 // Stage 1, read-only: farm status, when printers get free, the queue, print history and stored files.
 // Stage 2, the queue: add a file, print a past job again, reorder, remove from the queue, check the loaded filament.
-// Nothing here starts, pauses or cancels a print: queue changes only (MCP_READ_ONLY=true hides them).
+// Stage 3, the printers (only with MCP_PRINTER_CONTROL=true): send a queued job, pause, resume, cancel, enable or
+// disable, each one asked twice (a confirmToken). MCP_READ_ONLY=true hides stages 2 and 3.
 // The printer list of the API includes each printer's API key, user and password: they are never returned.
 const api = require("./fdm.js");
 
@@ -627,7 +628,7 @@ function checkFileFor(printer, file, ignoreMismatch) {
   const match = modelMatch(printer.model, m.printerModel);
   if (match === "mismatch" && !ignoreMismatch) {
     throw new Error(
-      `${fileNameOf(file)} was sliced for ${m.printerModel} and ${printer.name} is ${printer.model}. Nothing was queued. ` +
+      `${fileNameOf(file)} was sliced for ${m.printerModel} and ${printer.name} is ${printer.model}. Nothing was done. ` +
       "Ask the user; only if they confirm, call again with ignore_model_mismatch=true.",
     );
   }
@@ -665,6 +666,57 @@ async function addFileToQueue(printer, file, copies, position) {
   }
   if (position) await moveJobs(printer.id, ids, position);
   return ids;
+}
+
+// The filament each tool of a queued job needs against what is loaded in the printer (fork only).
+async function filamentReport(printer, job, overrides = new Map()) {
+  let r;
+  try {
+    r = await api.get(`/print-queue/${printer.id}/filament-mapping/${job.jobId}`);
+  } catch (e) {
+    // The job was just found in the queue, so a 404 means this FDM Monster has no such endpoint (official version)
+    if (/answered 404/.test(e.message)) {
+      return { supported: false, note: "This FDM Monster version cannot read the loaded filament." };
+    }
+    throw e;
+  }
+  if (!r?.supported) return { supported: false, printer: printer.name, note: "This printer does not report its loaded filament (only Snapmaker U1, or OctoPrint with Spoolman)." };
+  const headOf = new Map((r.loaded || []).map((h) => [h.head, h]));
+  // "PLA" and "PLA PLUS" / "Hyper PLA Plus" are the same family: only a different family (PLA vs PETG) is a problem
+  const words = (x) => norm(x).split(" ").filter(Boolean);
+  const typeCheck = (need, have) => {
+    if (!need || !have || norm(need) === norm(have)) return "same";
+    const n = words(need), h = words(have);
+    return n.some((w) => h.includes(w)) ? "similar" : "different";
+  };
+  const tools = (r.required || []).map((slot) => {
+    const pick = overrides.has(slot.tool) ? overrides.get(slot.tool) : (r.suggested || []).find((s) => s.tool === slot.tool)?.head;
+    const head = pick === null || pick === undefined ? null : headOf.get(pick);
+    const type = head?.loaded ? typeCheck(slot.type, head.type) : null;
+    const problem = !head || !head.loaded ? "nothing loaded for this tool" : type === "different" ? `needs ${slot.type}, loaded ${head.type}` : undefined;
+    return clean({
+      tool: slot.tool + 1,
+      needs: clean({ type: slot.type, color: slot.color, grams: round(slot.grams, 1) }),
+      head: head ? head.head + 1 : undefined,
+      loaded: head ? clean({ type: head.type, color: head.color, vendor: head.vendor, name: head.name, remainingGrams: round(head.remainingGrams, 0) }) : undefined,
+      typeNote: type === "similar" ? `needs ${slot.type}, loaded ${head.type} (same family)` : undefined,
+      lowFilament: head?.remainingGrams != null && slot.grams != null && head.remainingGrams < slot.grams ? true : undefined,
+      problem,
+    });
+  });
+  return clean({
+    supported: true,
+    printer: printer.name,
+    machine: r.machineType,
+    file: job.fileName,
+    ok: tools.every((t) => !t.problem && !t.lowFilament),
+    tools,
+    loadedHeads: (r.loaded || []).map((h) => clean({ head: h.head + 1, loaded: h.loaded, type: h.type, color: h.color, name: h.name, remainingGrams: round(h.remainingGrams, 0) })),
+    note: "Colors are hex: compare them by eye (close shades usually mean the same filament). Tools and heads are counted from 1.",
+    _mode: r.mode,
+    _loaded: r.loaded || [],
+    _required: r.required || [],
+  });
 }
 
 const COPIES = { type: "integer", minimum: 1, maximum: MAX_COPIES, default: 1, description: "How many copies to queue." };
@@ -804,49 +856,293 @@ const queueTools = [
       const list = await printers();
       const printer = a.printer ? findPrinter(list, a.printer) : list.find((p) => p.id === job.printerId);
       if (!printer) throw new Error(`The printer of job ${job.jobId} was not found.`);
-      let r;
+      const r = await filamentReport(printer, job);
+      const { _mode, _loaded, _required, ...answer } = r;
+      return answer;
+    },
+  },
+];
+
+// ---------- stage 3: the printers, with confirmation ----------
+// Only with MCP_PRINTER_CONTROL=true. Every action is asked twice: the first call changes nothing and answers what
+// would happen with a confirmToken; only a second call with that token does it, and only if the printer and the job
+// are still the same.
+const crypto = require("node:crypto");
+const PRINTER_CONTROL = /^(1|true|yes)$/i.test(process.env.MCP_PRINTER_CONTROL || "");
+const CONFIRM_MS = 10 * MIN;
+const START_FLAGS = { bedLevel: true, flowCalibrate: true, timelapse: false }; // same defaults as the web page (U1)
+const pendingActions = new Map(); // token → { key, expires }
+
+function askConfirmation(key, preview) {
+  const now = Date.now();
+  for (const [t, x] of pendingActions) if (x.expires < now) pendingActions.delete(t);
+  const token = crypto.randomBytes(4).toString("hex");
+  pendingActions.set(token, { key, expires: now + CONFIRM_MS });
+  return clean({
+    done: false,
+    ...preview,
+    confirmToken: token,
+    next: `Nothing was done yet. Tell the user what will happen and ask. Only if they say yes, call again with the same arguments and confirm="${token}" (valid 10 minutes).`,
+  });
+}
+
+function takeConfirmation(token, key) {
+  const t = String(token);
+  const x = pendingActions.get(t);
+  pendingActions.delete(t);
+  if (!x || x.expires < Date.now()) {
+    throw new Error("That confirmation is unknown or expired. Nothing was done: call again without confirm and ask the user again.");
+  }
+  if (x.key !== key) {
+    throw new Error("The printer or the job changed since the user was asked. Nothing was done: call again without confirm and ask the user again.");
+  }
+}
+
+// A printer and what it does right now (from its socket).
+async function printerNow(text, { allowDisabled = false } = {}) {
+  const list = await printers();
+  if (text === undefined || text === null || text === "") throw new Error("Say which printer (name or id).");
+  const p = allowDisabled ? findPrinter(list, text) : requirePrinter(list, text);
+  const [socket, printing] = await Promise.all([p.enabled ? socketOf(p.id) : null, printingJobs().catch(() => new Map())]);
+  const { _minutesLeft, ...st } = currentState(p, socket, printing.get(p.id), Date.now());
+  return { p, st };
+}
+
+const nowPrinting = (st) => clean({
+  file: st.file, jobId: st.jobId, progressPercent: st.progressPercent, elapsed: st.elapsed, timeLeft: st.timeLeft, endsAround: st.endsAround,
+});
+const stateText = (p, st) => `${p.name} is ${st.state}${st.file ? ` (${st.file})` : ""}${st.detail ? ` (${st.detail})` : ""}`;
+
+const CONTROL = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+const CONFIRM = { type: "string", description: "confirmToken of the previous call, only after the user said yes. Without it nothing is done." };
+
+const controlTools = [
+  {
+    name: "send_to_printer",
+    title: "Send a queued job to its printer (starts the print)",
+    annotations: { ...CONTROL, destructiveHint: true },
+    description:
+      "Send the next queued job of a free printer (or the job_id given, from its queue) to the printer: the print " +
+      "STARTS. Asked twice: the first call does nothing and answers the file, the checks and a confirmToken; call again " +
+      "with confirm only after the user said yes (and reminded them to check the bed is clear). Refused when the printer " +
+      "is not free, the file was sliced for another machine (unless ignore_model_mismatch after the user agrees), or the " +
+      "loaded filament does not match (unless the user picks tool_heads or agrees to ignore_filament_warnings). " +
+      "On a Snapmaker U1 the tool heads are chosen like the web page does.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        printer: PRINTER,
+        job_id: { type: "integer", description: "A job of this printer's queue (get_queue). Default: the first one." },
+        tool_heads: {
+          type: "array",
+          description: "Snapmaker U1 only: which tool head prints each tool of the file, counted from 1, e.g. [{tool: 1, head: 3}]. Default: the heads suggested by FDM Monster.",
+          items: {
+            type: "object",
+            properties: { tool: { type: "integer", minimum: 1 }, head: { type: "integer", minimum: 1 } },
+            required: ["tool", "head"],
+          },
+        },
+        ignore_model_mismatch: IGNORE_MODEL,
+        ignore_filament_warnings: {
+          type: "boolean",
+          default: false,
+          description: "Send even if the loaded filament looks wrong or too little. Only after the user agreed.",
+        },
+        confirm: CONFIRM,
+      },
+      required: ["printer"],
+    },
+    handler: async (a) => {
+      const { p, st } = await printerNow(a.printer);
+      if (st.state !== "free") throw new Error(`${stateText(p, st)}: only a free printer can take a print. Nothing was sent.`);
+      const queue = await queueOfPrinter(p.id);
+      if (!queue.length) throw new Error(`${p.name} has nothing queued. Queue a file first (add_to_queue).`);
+      const job = a.job_id ? queue.find((j) => j.jobId === Number(a.job_id)) : queue[0];
+      if (!job) throw new Error(`Job ${a.job_id} is not in the queue of ${p.name}. See get_queue.`);
+      // The official FDM Monster leaves fileStorageId out of the queue list: the job itself has it
+      const fileId = job.fileStorageId || (await api.get(`/print-jobs/${job.jobId}`))?.fileStorageId;
+      const file = fileId && (await storedFiles()).find((f) => f.fileStorageId === fileId);
+      if (!file) throw new Error(`The file of job ${job.jobId} (${job.fileName}) is not in File Storage: it cannot be sent.`);
+      const modelCheck = checkFileFor(p, file, a.ignore_model_mismatch === true);
+
+      const overrides = new Map();
+      for (const th of a.tool_heads || []) overrides.set(Number(th.tool) - 1, Number(th.head) - 1);
+      let filament;
       try {
-        r = await api.get(`/print-queue/${printer.id}/filament-mapping/${job.jobId}`);
+        filament = await filamentReport(p, job, overrides);
       } catch (e) {
-        // The job was just found in the queue, so a 404 means this FDM Monster has no such endpoint (official version)
-        if (/answered 404/.test(e.message)) {
-          return { supported: false, note: "This FDM Monster version cannot read the loaded filament." };
-        }
-        throw e;
+        // Like the web page: never send without the check, a U1 would start with the default tool heads
+        throw new Error(`Could not read the filament loaded in ${p.name} (${e.message}). Nothing was sent: try again in a moment.`);
       }
-      if (!r?.supported) return { supported: false, printer: printer.name, note: "This printer does not report its loaded filament (only Snapmaker U1, or OctoPrint with Spoolman)." };
-      const headOf = new Map((r.loaded || []).map((h) => [h.head, h]));
-      // "PLA" and "PLA PLUS" / "Hyper PLA Plus" are the same family: only a different family (PLA vs PETG) is a problem
-      const words = (x) => norm(x).split(" ").filter(Boolean);
-      const typeCheck = (need, have) => {
-        if (!need || !have || norm(need) === norm(have)) return "same";
-        const n = words(need), h = words(have);
-        return n.some((w) => h.includes(w)) ? "similar" : "different";
-      };
-      const tools = (r.required || []).map((slot) => {
-        const pick = (r.suggested || []).find((s) => s.tool === slot.tool);
-        const head = pick?.head === null || pick?.head === undefined ? null : headOf.get(pick.head);
-        const type = head?.loaded ? typeCheck(slot.type, head.type) : null;
-        const problem = !head || !head.loaded ? "nothing loaded for this tool" : type === "different" ? `needs ${slot.type}, loaded ${head.type}` : undefined;
-        return clean({
-          tool: slot.tool + 1,
-          needs: clean({ type: slot.type, color: slot.color, grams: round(slot.grams, 1) }),
-          head: head ? head.head + 1 : undefined,
-          loaded: head ? clean({ type: head.type, color: head.color, vendor: head.vendor, name: head.name, remainingGrams: round(head.remainingGrams, 0) }) : undefined,
-          typeNote: type === "similar" ? `needs ${slot.type}, loaded ${head.type} (same family)` : undefined,
-          lowFilament: head?.remainingGrams != null && slot.grams != null && head.remainingGrams < slot.grams ? true : undefined,
-          problem,
-        });
+      if (overrides.size && !(filament.supported && filament._mode === "remap")) {
+        throw new Error(`${p.name} cannot choose tool heads (only a Snapmaker U1 with the fork of FDM Monster). Nothing was sent: call again without tool_heads.`);
+      }
+      let filamentMap;
+      if (filament.supported) {
+        for (const [tool, head] of overrides) {
+          if (!filament._required.some((s) => s.tool === tool)) throw new Error(`The file has no tool ${tool + 1}.`);
+          if (!filament._loaded.some((h) => h.head === head)) throw new Error(`${p.name} has no tool head ${head + 1}.`);
+        }
+        if (filament._mode === "remap" && filament._required.length) {
+          const empty = filament.tools.filter((t) => !t.head || t.problem === "nothing loaded for this tool");
+          if (empty.length) {
+            throw new Error(
+              `No loaded tool head for tool ${empty.map((t) => t.tool).join(", ")} of ${job.fileName}. Nothing was sent. ` +
+              `Loaded: ${JSON.stringify(filament.loadedHeads)}. Ask the user to load the filament or to choose tool_heads.`,
+            );
+          }
+          filamentMap = { mapTable: filament.tools.map((t) => [t.tool - 1, t.head - 1]), ...START_FLAGS };
+        }
+        if (!filament.ok && a.ignore_filament_warnings !== true) {
+          throw new Error(
+            `The loaded filament does not match ${job.fileName}: ${JSON.stringify(filament.tools)}. Nothing was sent. ` +
+            "Tell the user; call again with other tool_heads, or with ignore_filament_warnings=true only if they agree.",
+          );
+        }
+      }
+
+      const key = `send:${p.id}:${job.jobId}:${JSON.stringify(filamentMap?.mapTable ?? null)}`;
+      const minutes = job.estimatedTimeSeconds ? job.estimatedTimeSeconds / 60 : null;
+      const what = clean({
+        printer: p.name,
+        job: queueItem(job),
+        endsAround: minutes ? when(Date.now() + minutes * MIN) : undefined,
+        modelCheck,
+        filament: filament.supported
+          ? clean({ ok: filament.ok, tools: filament.tools, ignoredWarnings: !filament.ok || undefined })
+          : { checked: false, note: filament.note },
+        startOptions: filamentMap ? { bedLevel: true, flowCalibrate: true, timelapse: false } : undefined,
       });
+      if (!a.confirm) {
+        return askConfirmation(key, { action: `START printing ${job.fileName} on ${p.name}`, ...what, reminder: "Ask the user to check that the bed is clear." });
+      }
+      takeConfirmation(a.confirm, key);
+      await api.post(`/print-queue/${p.id}/submit/${job.jobId}`, filamentMap ? { filamentMap } : {});
       return clean({
-        supported: true,
-        printer: printer.name,
-        machine: r.machineType,
-        file: job.fileName,
-        ok: tools.every((t) => !t.problem && !t.lowFilament),
-        tools,
-        loadedHeads: (r.loaded || []).map((h) => clean({ head: h.head + 1, loaded: h.loaded, type: h.type, color: h.color, name: h.name, remainingGrams: round(h.remainingGrams, 0) })),
-        note: "Colors are hex: compare them by eye (close shades usually mean the same filament). Tools and heads are counted from 1.",
+        done: true,
+        sent: what,
+        note: "FDM Monster uploads the file and the printer starts. Check get_farm_status in a minute.",
+      });
+    },
+  },
+  {
+    name: "pause_print",
+    title: "Pause the print of a printer",
+    annotations: CONTROL,
+    description: "Pause what a printer is printing. Asked twice: the first call answers what would be paused and a confirmToken; call again with confirm only after the user said yes.",
+    inputSchema: { type: "object", properties: { printer: PRINTER, confirm: CONFIRM }, required: ["printer"] },
+    handler: async (a) => {
+      const { p, st } = await printerNow(a.printer);
+      if (st.state !== "printing") throw new Error(`${stateText(p, st)}: only a printing printer can be paused. Nothing was done.`);
+      const key = `pause:${p.id}:${st.file}`;
+      if (!a.confirm) return askConfirmation(key, { action: `PAUSE ${p.name}`, printer: p.name, printing: nowPrinting(st) });
+      takeConfirmation(a.confirm, key);
+      await api.post(`/printer/${p.id}/job/pause`);
+      return { done: true, paused: p.name, file: st.file, note: "resume_print continues it." };
+    },
+  },
+  {
+    name: "resume_print",
+    title: "Resume a paused print",
+    annotations: CONTROL,
+    description: "Resume the paused print of a printer. Asked twice: the first call answers what would be resumed and a confirmToken; call again with confirm only after the user said yes.",
+    inputSchema: { type: "object", properties: { printer: PRINTER, confirm: CONFIRM }, required: ["printer"] },
+    handler: async (a) => {
+      const { p, st } = await printerNow(a.printer);
+      if (st.state !== "paused") throw new Error(`${stateText(p, st)}: only a paused print can be resumed. Nothing was done.`);
+      const key = `resume:${p.id}:${st.file}`;
+      if (!a.confirm) return askConfirmation(key, { action: `RESUME ${p.name}`, printer: p.name, printing: nowPrinting(st) });
+      takeConfirmation(a.confirm, key);
+      await api.post(`/printer/${p.id}/job/resume`);
+      return { done: true, resumed: p.name, file: st.file };
+    },
+  },
+  {
+    name: "cancel_print",
+    title: "Cancel the print of a printer",
+    annotations: { ...CONTROL, destructiveHint: true },
+    description:
+      "Cancel what a printer is printing or has paused: the part on the bed is lost and it cannot be resumed. Give the " +
+      "job_id from get_farm_status so the right print is cancelled. Asked twice: the first call answers what would be " +
+      "cancelled and a confirmToken; call again with confirm only after the user said yes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        printer: PRINTER,
+        job_id: { type: "integer", description: "jobId of the print (get_farm_status). If it is not what the printer prints now, nothing is done." },
+        confirm: CONFIRM,
+      },
+      required: ["printer"],
+    },
+    handler: async (a) => {
+      const { p, st } = await printerNow(a.printer);
+      if (!["printing", "paused"].includes(st.state)) throw new Error(`${stateText(p, st)}: there is no print to cancel. Nothing was done.`);
+      if (a.job_id && st.jobId && Number(a.job_id) !== st.jobId) {
+        throw new Error(`${p.name} prints job ${st.jobId} (${st.file}), not job ${a.job_id}. Nothing was done.`);
+      }
+      const key = `cancel:${p.id}:${st.file}:${st.jobId ?? ""}`;
+      if (!a.confirm) {
+        return askConfirmation(key, {
+          action: `CANCEL the print of ${p.name}`,
+          printer: p.name,
+          printing: nowPrinting(st),
+          jobNotChecked: a.job_id && !st.jobId ? "This FDM Monster does not say the job id of the print: check the file name with the user." : undefined,
+          warning: "The part on the bed is lost; a cancelled print cannot be resumed.",
+        });
+      }
+      takeConfirmation(a.confirm, key);
+      await api.post(`/printer/${p.id}/job/cancel`);
+      return { done: true, cancelled: p.name, file: st.file, note: "The printer may take a moment to stop and cool down." };
+    },
+  },
+  {
+    name: "set_printer_enabled",
+    title: "Enable or disable a printer",
+    annotations: { ...CONTROL, idempotentHint: true },
+    description:
+      "Enable or disable a printer in FDM Monster (a disabled printer is not watched and takes no jobs), with an " +
+      "optional reason when disabling (e.g. 'nozzle change'). A printer that prints or is paused cannot be disabled. " +
+      "Asked twice: the first call answers what would change and a confirmToken; call again with confirm only after the user said yes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        printer: PRINTER,
+        enabled: { type: "boolean", description: "true to enable, false to disable." },
+        reason: { type: "string", maxLength: 200, description: "Why it is disabled (shown in FDM Monster). Only when disabling." },
+        confirm: CONFIRM,
+      },
+      required: ["printer", "enabled"],
+    },
+    handler: async (a) => {
+      const { p, st } = await printerNow(a.printer, { allowDisabled: true });
+      const enable = a.enabled === true;
+      if (p.enabled === enable) return { done: false, printer: p.name, note: `${p.name} is already ${enable ? "enabled" : "disabled"}. Nothing to do.` };
+      if (!enable && ["printing", "paused", "cancelling"].includes(st.state)) {
+        throw new Error(`${stateText(p, st)}: it cannot be disabled while it has a print. Nothing was done.`);
+      }
+      const reason = !enable && a.reason ? String(a.reason).trim().slice(0, 200) : null;
+      const key = `enabled:${p.id}:${enable}:${reason ?? ""}`;
+      if (!a.confirm) {
+        return askConfirmation(key, {
+          action: `${enable ? "ENABLE" : "DISABLE"} ${p.name}`,
+          printer: p.name,
+          reason: reason || undefined,
+          wasDisabledBecause: enable ? p.disabledReason : undefined,
+          queued: (await queueOfPrinter(p.id)).length || undefined,
+        });
+      }
+      takeConfirmation(a.confirm, key);
+      await api.patch(`/printer/${p.id}/enabled`, { enabled: enable });
+      let reasonSaved = true;
+      try {
+        await api.patch(`/printer/${p.id}/disabled-reason`, { disabledReason: reason });
+      } catch (_) { reasonSaved = false; }
+      return clean({
+        done: true,
+        printer: p.name,
+        enabled: enable,
+        reason: reason || undefined,
+        note: !reasonSaved && reason ? "Disabled, but the reason could not be saved." : undefined,
       });
     },
   },
@@ -859,11 +1155,20 @@ const INSTRUCTIONS =
   (READ_ONLY
     ? "This server is READ-ONLY: it cannot change the queue or send, pause or cancel prints; say that it is done in " +
       "the FDM Monster web page. "
-    : "It can change the queue (add_to_queue, reprint_job, move_in_queue, remove_from_queue) but it cannot send, " +
-      "pause or cancel prints: a queued job waits until someone sends it from the FDM Monster web page. Before " +
-      "changing the queue be sure of the file and the printer (ask when several match) and afterwards say what " +
-      "changed. Never set ignore_model_mismatch without the user's OK. ") +
+    : "It can change the queue (add_to_queue, reprint_job, move_in_queue, remove_from_queue). Before changing the " +
+      "queue be sure of the file and the printer (ask when several match) and afterwards say what changed. Never set " +
+      "ignore_model_mismatch without the user's OK. " +
+      (PRINTER_CONTROL
+        ? "It can also act on printers (send_to_printer starts a print; pause_print, resume_print, cancel_print, " +
+          "set_printer_enabled). These are asked twice: the first call does nothing and returns a confirmToken; tell " +
+          "the user exactly what will happen and pass confirm only after they say yes in this conversation, never on " +
+          "your own. Never set ignore_filament_warnings without the user's OK. "
+        : "It cannot send, pause or cancel prints: a queued job waits until someone sends it from the FDM Monster web " +
+          "page. ")) +
   "Times in the answers are already in the farm's local time. Times left are estimates (slicer time minus the time " +
   "printed). Answer in the user's language.";
 
-module.exports = { tools: READ_ONLY ? tools : [...tools, ...queueTools], INSTRUCTIONS };
+module.exports = {
+  tools: READ_ONLY ? tools : [...tools, ...queueTools, ...(PRINTER_CONTROL ? controlTools : [])],
+  INSTRUCTIONS,
+};
